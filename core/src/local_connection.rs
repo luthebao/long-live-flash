@@ -3,6 +3,7 @@ use crate::avm1::globals::local_connection::LocalConnection as Avm1LocalConnecti
 use crate::avm2::Domain as Avm2Domain;
 use crate::avm2::object::LocalConnectionObject;
 use crate::context::UpdateContext;
+use crate::external::{ExternalInterface, Value as ExtValue};
 use crate::string::AvmString;
 use flash_lso::types::Value as AmfValue;
 use fnv::FnvHashMap;
@@ -11,6 +12,72 @@ use gc_arena::collect::Trace;
 use llflash_macros::istr;
 use llflash_wstr::{WStr, WString};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// Convert AMF value (from flash-lso) to the external interface intermediate format.
+fn amf_to_ext(v: AmfValue) -> ExtValue {
+    match v {
+        AmfValue::Number(n) => ExtValue::Number(n),
+        AmfValue::Bool(b) => ExtValue::Bool(b),
+        AmfValue::String(s) => ExtValue::String(s),
+        AmfValue::Null => ExtValue::Null,
+        AmfValue::Undefined => ExtValue::Undefined,
+        AmfValue::Integer(i) => ExtValue::Number(i as f64),
+        AmfValue::ECMAArray(_, _, elements, _) => {
+            ExtValue::List(elements.into_iter().map(|e| amf_to_ext(e.value().clone())).collect())
+        }
+        AmfValue::StrictArray(_, values) => {
+            ExtValue::List(values.into_iter().map(|v| amf_to_ext((*v).clone())).collect())
+        }
+        AmfValue::VectorInt(values, _) => ExtValue::List(values.into_iter().map(|v| ExtValue::Number(v as f64)).collect()),
+        AmfValue::VectorUInt(values, _) => ExtValue::List(values.into_iter().map(|v| ExtValue::Number(v as f64)).collect()),
+        AmfValue::VectorDouble(values, _) => ExtValue::List(values.into_iter().map(ExtValue::Number).collect()),
+        AmfValue::VectorObject(_, values, _, _) => {
+            ExtValue::List(values.into_iter().map(|v| amf_to_ext((*v).clone())).collect())
+        }
+        AmfValue::Object(_, elements, _) => {
+            let mut map = BTreeMap::new();
+            for el in elements {
+                map.insert(el.name.to_string(), amf_to_ext((*el.value).clone()));
+            }
+            ExtValue::Object(map)
+        }
+        AmfValue::Dictionary(_, pairs, _) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in pairs {
+                let key_str = match amf_to_ext((*k).clone()) {
+                    ExtValue::String(s) => s,
+                    ExtValue::Number(n) => n.to_string(),
+                    ExtValue::Bool(b) => b.to_string(),
+                    _ => "key".to_string(),
+                };
+                map.insert(key_str, amf_to_ext((*v).clone()));
+            }
+            ExtValue::Object(map)
+        }
+        AmfValue::Date(ts, _) => ExtValue::Number(ts),
+        AmfValue::XML(s, _) => ExtValue::String(s),
+        AmfValue::AMF3(v) => amf_to_ext((*v).clone()),
+        AmfValue::Amf3ObjectReference(_) => ExtValue::Undefined,
+        AmfValue::Custom(_, elements, _) => {
+            let mut map = BTreeMap::new();
+            for el in elements {
+                map.insert(el.name.to_string(), amf_to_ext((*el.value).clone()));
+            }
+            ExtValue::Object(map)
+        }
+        AmfValue::Reference(_) => ExtValue::Undefined,
+        AmfValue::Unsupported => ExtValue::Undefined,
+        AmfValue::ByteArray(_) => {
+            // Not representable in the external format for our use case
+            ExtValue::String(String::new())
+        }
+    }
+}
+
+/// Page-side function a hosting page may define to receive LocalConnection
+/// messages that no movie in this player instance is listening for.
+pub const HOST_RECEIVER_NAME: &str = "__llflashLocalConnection";
 
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
@@ -76,7 +143,15 @@ pub struct QueuedMessage<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub enum QueuedMessageKind<'gc> {
-    Failure,
+    /// The send had no listener at send time. The message is kept so delivery
+    /// can still offer it to a host-provided receiver.
+    Failure {
+        #[collect(require_static)]
+        connection_name: WString,
+        method_name: AvmString<'gc>,
+        #[collect(require_static)]
+        arguments: Vec<AmfValue>,
+    },
     Message {
         #[collect(require_static)]
         connection_name: WString,
@@ -89,9 +164,6 @@ pub enum QueuedMessageKind<'gc> {
 impl<'gc> QueuedMessageKind<'gc> {
     pub fn deliver(self, source: LocalConnectionKind<'gc>, context: &mut UpdateContext<'gc>) {
         match self {
-            QueuedMessageKind::Failure => {
-                source.send_status(istr!(context, "error"), context);
-            }
             QueuedMessageKind::Message {
                 connection_name,
                 method_name,
@@ -100,11 +172,50 @@ impl<'gc> QueuedMessageKind<'gc> {
                 if let Some(receiver) = context.local_connections.find_listener(&connection_name) {
                     source.send_status(istr!(context, "status"), context);
                     receiver.run_method(context, method_name, arguments);
+                } else if Self::deliver_to_host(&connection_name, method_name, &arguments, context) {
+                    source.send_status(istr!(context, "status"), context);
+                } else {
+                    source.send_status(istr!(context, "error"), context);
+                }
+            }
+            QueuedMessageKind::Failure {
+                connection_name,
+                method_name,
+                arguments,
+            } => {
+                if Self::deliver_to_host(&connection_name, method_name, &arguments, context) {
+                    source.send_status(istr!(context, "status"), context);
                 } else {
                     source.send_status(istr!(context, "error"), context);
                 }
             }
         }
+    }
+
+    /// Offer a message to a receiver living outside the player.
+    ///
+    /// The original hosting ran the sound player as a separate Flash process, so a
+    /// message with no listener inside the movie is not necessarily undeliverable -
+    /// the page may implement the receiver. Returns whether the host took it.
+    fn deliver_to_host(
+        connection_name: &WStr,
+        method_name: AvmString<'gc>,
+        arguments: &[AmfValue],
+        context: &mut UpdateContext<'gc>,
+    ) -> bool {
+        if !context.external_interface.available() {
+            return false;
+        }
+
+        let mut host_args = Vec::with_capacity(arguments.len() + 2);
+        host_args.push(ExtValue::String(connection_name.to_string()));
+        host_args.push(ExtValue::String(method_name.to_string()));
+        host_args.extend(arguments.iter().cloned().map(amf_to_ext));
+
+        matches!(
+            ExternalInterface::call_method(context, HOST_RECEIVER_NAME, &host_args),
+            ExtValue::Bool(true)
+        )
     }
 }
 
@@ -196,7 +307,11 @@ impl<'gc> LocalConnections<'gc> {
                 arguments,
             }
         } else {
-            QueuedMessageKind::Failure
+            QueuedMessageKind::Failure {
+                connection_name,
+                method_name,
+                arguments,
+            }
         };
         self.messages.push(QueuedMessage {
             source: source.into(),
